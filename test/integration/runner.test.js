@@ -28,6 +28,10 @@ const threadWarning = (run, threadNo) => {
     return entry.match(/\(WARNING: (.*)\)$/)?.[1] ?? null;
 };
 
+// the order in which a thread ran Cypress and was retried (see retryAllFailedSpecs), from its log
+const threadTimeline = (run, threadNo) => [...run.readReportFile(`cypress-logs/thread_${threadNo}.txt`).matchAll(new RegExp(`Start of thread #${threadNo}:|Retry attempt (\\d+) of thread #${threadNo}`, 'g'))]
+    .map(([, attempt]) => (attempt ? `retry ${attempt}` : 'ran Cypress'));
+
 const statuses = (results) => results.map((result) => `${titleOf(result.fullName)}: ${result.status}`).sort();
 
 // the totals of a JUnit report, and the result of each test case in it (as "<name>: <passed|failure|error|skipped>")
@@ -80,7 +84,7 @@ describe('runner (real Cypress)', () => {
             assert.equal(run.benchmark.order.length, 4);
 
             // the flaky test passed on its second attempt, so it's a warning
-            assert.match(run.readReportFile('thread-performance-summary.txt'), /^11 of 11 tests passed \(100%\), with 1 skipped\. 1 test failed 1 time$/);
+            assert.equal(run.readReportFile('thread-performance-summary.txt'), '11 of 11 tests passed (100%). As on the Allure report\'s overview, the percentage only counts tests that passed, failed or were broken, so it leaves out 1 skipped test. 1 test failed 1 time.');
             assert.match(run.reportHtml, /id="cmr-run-config"/);
             assert.match(run.reportHtml, /runs every phase, counting every test up front \(sync API\)/);
             assert.match(run.reportHtml, /cmr-warn cmr-headline/);
@@ -232,6 +236,25 @@ describe('runner (real Cypress)', () => {
             assert.deepEqual(generated.map((result) => result.status), ['passed', 'passed', 'passed']);
             generated.forEach((result) => assert.match(result.statusDetails.message, /This test is therefore assumed to have passed previously and has been marked as passed in this report\./));
 
+            // the results the runner added are identified in the same way as those allure-cypress wrote (e.g. for fail.cy.js),
+            // so that they look the same in the report
+            const identity = (name) => {
+                const result = run.results.find((r) => r.name === name);
+                return { fullName: result.fullName, titlePath: result.titlePath, package: result.labels.find((label) => label.name === 'package')?.value };
+            };
+            const projectPath = ['cypress-multithreaded-runner', 'test', 'fixtures', 'cypress-project', 'cypress', 'e2e'];
+
+            assert.deepEqual(identity('fails'), {
+                fullName: 'cypress-multithreaded-runner:test/fixtures/cypress-project/cypress/e2e/failing/fail.cy.js#Failing suite fails',
+                titlePath: [...projectPath, 'failing', 'fail.cy.js', 'Failing suite'],
+                package: 'cypress-multithreaded-runner.test.fixtures.cypress-project.cypress.e2e.failing.fail.cy.js',
+            });
+            assert.deepEqual(identity('passes nested'), {
+                fullName: 'cypress-multithreaded-runner:test/fixtures/cypress-project/cypress/e2e/phase1/pass.cy.js#Passing suite nested passes nested',
+                titlePath: [...projectPath, 'phase1', 'pass.cy.js', 'Passing suite', 'nested'],
+                package: 'cypress-multithreaded-runner.test.fixtures.cypress-project.cypress.e2e.phase1.pass.cy.js',
+            });
+
             // the JUnit report has them too
             assert.deepEqual(readJUnit(run.readReportFile('combined-junit-report.xml')), {
                 totals: { tests: 5, failures: 1, errors: 0, skipped: 0 },
@@ -277,10 +300,6 @@ describe('runner (real Cypress)', () => {
 
         const listed = (threadNo, note = '') => `Thread #${threadNo}: "cypress/e2e/retry-phases/${specs[threadNo]}.cy.js"${note}`;
 
-        // the order in which a thread ran Cypress and was retried, from its log
-        const timeline = (threadNo) => [...run.readReportFile(`cypress-logs/thread_${threadNo}.txt`).matchAll(new RegExp(`Start of thread #${threadNo}:|Retry attempt (\\d+) of thread #${threadNo}`, 'g'))]
-            .map(([, attempt]) => (attempt ? `retry ${attempt}` : 'ran Cypress'));
-
         try {
             assert.equal(run.exitCode, 0, run.output);
             assert.match(run.output, /8 tests found in 8 spec files/);
@@ -306,7 +325,7 @@ describe('runner (real Cypress)', () => {
             ].join('\n')), run.output);
             assert.doesNotMatch(run.output, /Retry attempt 3 of 3/);
 
-            assert.deepEqual(Object.keys(specs).map(Number).map(timeline), [
+            assert.deepEqual(Object.keys(specs).map((threadNo) => threadTimeline(run, threadNo)), [
                 ['ran Cypress', 'retry 1', 'ran Cypress'],
                 ['ran Cypress', 'retry 1', 'ran Cypress'],
                 ['ran Cypress'],
@@ -359,7 +378,7 @@ describe('runner (real Cypress)', () => {
             // the reports tell threads that failed apart from threads that were only retried because phase 1 failed
             assert.equal(
                 run.readReportFile('thread-performance-summary.txt'),
-                '8 of 8 tests passed (100%). 4 threads failed and had to be retried. 3 threads were retried because a thread in an earlier phase failed. 4 tests failed 1 time',
+                '8 of 8 tests passed (100%). 4 threads failed and had to be retried. 3 threads were retried because a thread in an earlier phase failed. 4 tests failed 1 time.',
             );
 
             // each attempt of a retried thread is described separately
@@ -376,6 +395,101 @@ describe('runner (real Cypress)', () => {
                 stoppedThenFailed,
                 stoppedThenFailed,
             ]);
+        } finally {
+            fs.rmSync(markerDir, { recursive: true, force: true });
+            run.cleanup();
+        }
+    });
+
+    scenario('stops subsequent phases again each time a retried spec file in an earlier phase fails again', async () => {
+        const title = 'stops subsequent phases again each time a retried spec file in an earlier phase fails again';
+        const markerDir = path.join(os.tmpdir(), `cmr-keep-failing-markers-${Date.now()}`);
+
+        // phase 1 is threads #1-3 and phase 2 is threads #4-6. #3, the last spec file in phase 1, fails every time it
+        // runs, once #4 & #5 are running their tests. Phase 2's spec files run for far longer than that, and #6 waits for
+        // a free thread (there are 3), so it can only start once #3 has failed
+        const specs = {
+            1: 'phase1/a-passes',
+            2: 'phase1/b-passes',
+            3: 'phase1/c-always-fails',
+            4: 'phase2/a-long-running',
+            5: 'phase2/b-long-running',
+            6: 'phase2/c-long-running',
+        };
+
+        const run = await runScenario(title, {
+            phases: [
+                { specsDir: 'cypress/e2e/retry-phases-keep-failing/phase1', passthroughEnvArgs: `retryMarker=${markerDir}` },
+                { specsDir: 'cypress/e2e/retry-phases-keep-failing/phase2', passthroughEnvArgs: `retryMarker=${markerDir}` },
+            ],
+            stopSubsequentPhasesOnFail: true,
+            maxConcurrentThreads: 3,
+            retryAllFailedSpecs: 2,
+        });
+
+        const listed = (threadNo, note = '') => `Thread #${threadNo}: "cypress/e2e/retry-phases-keep-failing/${specs[threadNo]}.cy.js"${note}`;
+
+        // the first run and both retries end the same way: #3 fails, so #4 & #5 are stopped mid-run and #6 never starts
+        const retried = [listed(3), listed(4, ' (stopped)'), listed(5, ' (stopped)'), listed(6, ' (didn\'t run)')];
+
+        try {
+            assert.equal(run.exitCode, 1, run.output);
+            assert.match(run.output, /6 tests found in 6 spec files/);
+
+            // phase 2 was stopped in the first run, and again in each retry
+            assert.equal(run.output.match(/Thread #3 failed, and as it's from phase #1, all threads from following phases will be stopped immediately/g)?.length, 3, run.output);
+
+            [1, 2].forEach((retryAttempt) => {
+                assert.ok(run.output.includes([
+                    `1 thread failed and 3 threads were stopped because a thread in an earlier phase failed. Retry attempt ${retryAttempt} of 2 will begin:`,
+                    ...retried,
+                ].join('\n')), run.output);
+            });
+            assert.doesNotMatch(run.output, /Retry attempt 3/);
+
+            // #1 & #2 passed so weren't retried. #3, #4 & #5 ran each time. #6 never got to run (so it has no log)
+            assert.deepEqual([1, 2, 3, 4, 5].map((threadNo) => threadTimeline(run, threadNo)), [
+                ['ran Cypress'],
+                ['ran Cypress'],
+                ['ran Cypress', 'retry 1', 'ran Cypress', 'retry 2', 'ran Cypress'],
+                ['ran Cypress', 'retry 1', 'ran Cypress', 'retry 2', 'ran Cypress'],
+                ['ran Cypress', 'retry 1', 'ran Cypress', 'retry 2', 'ran Cypress'],
+            ]);
+            assert.doesNotMatch(run.output, /Start of thread #6:/);
+
+            // #3 failed in each of its 3 attempts. Phase 2's tests never finished, so they're added to the report as failed
+            assert.deepEqual(run.allureStatistic, { failed: 4, broken: 0, skipped: 0, passed: 2, unknown: 0, total: 6 });
+            assert.deepEqual(statuses(run.results), [
+                'Keeps failing: phase 1 spec A passes: passed',
+                'Keeps failing: phase 1 spec B passes: passed',
+                'Keeps failing: phase 1 spec C always fails: failed',
+                'Keeps failing: phase 1 spec C always fails: failed',
+                'Keeps failing: phase 1 spec C always fails: failed',
+                'Keeps failing: phase 2 spec A runs for a long time: failed',
+                'Keeps failing: phase 2 spec B runs for a long time: failed',
+                'Keeps failing: phase 2 spec C runs for a long time: failed',
+            ]);
+
+            const generated = generatedResults(run.results);
+            assert.deepEqual(statuses(generated), [
+                'Keeps failing: phase 2 spec A runs for a long time: failed',
+                'Keeps failing: phase 2 spec B runs for a long time: failed',
+                'Keeps failing: phase 2 spec C runs for a long time: failed',
+            ]);
+            generated.forEach((result) => assert.match(result.statusDetails.message, /didn't run because a thread in an earlier phase failed/));
+
+            assert.deepEqual(run.benchmark.fails.sort(), Object.values(specs).slice(2).map((spec) => `cypress/e2e/retry-phases-keep-failing/${spec}.cy.js`));
+
+            assert.equal(
+                run.readReportFile('thread-performance-summary.txt'),
+                '2 of 6 tests passed (33.33%). 3 threads didn\'t complete because a thread in an earlier phase failed. 1 thread failed and had to be retried. 3 threads were retried because a thread in an earlier phase failed. 3 tests didn\'t produce a result and have been filled in as failed. 1 test failed 3 times.',
+            );
+
+            const threadReport = run.readReportFile('thread-performance-report.txt');
+            assert.equal(threadWarning(run, 3), 'In the first attempt: 1 test failed 1 time and the spec file failed. In the second attempt: 1 test failed 1 time and the spec file failed. In the third attempt: 1 test failed 1 time and the spec file failed');
+            assert.ok(threadReport.includes(`Thread #4 [cypress/e2e/retry-phases-keep-failing/${specs[4]}.cy.js] (3 attempts)\nERROR: Thread was stopped because a thread in an earlier phase failed`), threadReport);
+            assert.ok(threadReport.includes(`Thread #5 [cypress/e2e/retry-phases-keep-failing/${specs[5]}.cy.js] (3 attempts)\nERROR: Thread was stopped because a thread in an earlier phase failed`), threadReport);
+            assert.ok(threadReport.includes(`Thread #6 [cypress/e2e/retry-phases-keep-failing/${specs[6]}.cy.js] (3 attempts)\nERROR: Thread did not run because a thread in an earlier phase failed`), threadReport);
         } finally {
             fs.rmSync(markerDir, { recursive: true, force: true });
             run.cleanup();
@@ -456,6 +570,10 @@ describe('runner (real Cypress)', () => {
         //  #5 passes-after-test-retries.cy.js   every test passes, but one needs 2 retries first
         //  #6 retries.cy.js                     tests that pass on their 2nd, 3rd & 4th attempts, and one that never does
         //  #7 skipped.cy.js                     tests that are skipped in various ways
+        //  #8 unreported-every-test.cy.js       its test passes, but the thread produces no results (it runs without the Allure writer)
+        //  #9 unreported-one-test.cy.js         both tests pass, but only one produces a result (the other's goes missing)
+        // Each status has a different number of tests (13 passed, 4 failed, 3 broken, 6 skipped & 2 unknown), so that a
+        // count or percentage worked out from the wrong statuses stands out
         const run = await runScenario('reports a mix of passed, failed, broken, skipped and retried tests', {
             phases: [{ specsDir: 'cypress/e2e/mixed', passthroughEnvArgs: `retryMarker=${markerDir}` }],
             maxConcurrentThreads: 4,
@@ -466,16 +584,19 @@ describe('runner (real Cypress)', () => {
 
         try {
             assert.equal(run.exitCode, 1, run.output);
-            assert.match(run.output, /24 tests found in 7 spec files/);
+            assert.match(run.output, /28 tests found in 9 spec files/);
 
             // the JUnit report has every test once, with its final result, so it agrees with the Allure report (below),
-            // although threads crashed and spec files were retried
+            // although threads crashed, spec files were retried and tests didn't produce results. Unknown results are errors
             const jUnit = readJUnit(run.readReportFile('combined-junit-report.xml'));
-            assert.deepEqual(jUnit.totals, { tests: 24, failures: 3, errors: 3, skipped: 6 });
-            assert.equal(new Set(jUnit.testCases.map((testCase) => testCase.replace(/: \w+$/, ''))).size, 24);
+            assert.deepEqual(jUnit.totals, { tests: 28, failures: 4, errors: 5, skipped: 6 });
+            assert.equal(new Set(jUnit.testCases.map((testCase) => testCase.replace(/: \w+$/, ''))).size, 28);
             assert.ok(jUnit.testCases.includes('Spec retry only passes when the spec file is retried: passed'), jUnit.testCases.join('\n'));
             assert.ok(jUnit.testCases.includes('Retries fails every attempt: failure'), jUnit.testCases.join('\n'));
             assert.ok(jUnit.testCases.includes('Broken is broken on every attempt: error'), jUnit.testCases.join('\n'));
+            assert.ok(jUnit.testCases.includes('Unreported passes without producing a result: error'), jUnit.testCases.join('\n'));
+            assert.ok(jUnit.testCases.includes('Partly unreported produces a result: passed'), jUnit.testCases.join('\n'));
+            assert.ok(jUnit.testCases.includes('Partly unreported passes, but its result goes missing: error'), jUnit.testCases.join('\n'));
 
             // threads #1, #3, #4 & #6 fail the first time. They're retried (as is every failing thread), but #4 is the only one that passes
             assert.ok(run.output.includes([
@@ -486,16 +607,41 @@ describe('runner (real Cypress)', () => {
                 'Thread #6: "cypress/e2e/mixed/retries.cy.js"',
             ].join('\n')), run.output);
 
-            assert.deepEqual(run.allureStatistic, { failed: 3, broken: 3, skipped: 6, passed: 12, unknown: 0, total: 24 });
-            assert.deepEqual(generatedResults(run.results), []);
+            assert.deepEqual(run.allureStatistic, { failed: 4, broken: 3, skipped: 6, passed: 13, unknown: 2, total: 28 });
 
-            // 12 passed out of 18 (24 tests, minus the 6 that were skipped)
-            assert.equal(run.benchmark.successPercentage, 66.67);
+            // as on the Allure report's overview: 13 passed out of the 20 that passed, failed or were broken (leaving out the 6
+            // that were skipped and the 2 whose result is unknown), rounded down
+            assert.equal(run.benchmark.successPercentage, 65);
             assert.deepEqual(run.benchmark.fails.sort(), [
                 'cypress/e2e/mixed/broken.cy.js',
                 'cypress/e2e/mixed/failures.cy.js',
                 'cypress/e2e/mixed/retries.cy.js',
+                'cypress/e2e/mixed/unreported-every-test.cy.js',
+                'cypress/e2e/mixed/unreported-one-test.cy.js',
             ]);
+
+            // threads #8 & #9: Cypress says every test passed, but #8 produced no results, and #9 a result for only one of its
+            // tests. They're errors (although they aren't retried, as Cypress says they passed), and the tests without a result
+            // are added to the reports (above) as unknown, so that the number of tests is complete
+            [8, 9].forEach((threadNo) => {
+                assert.match(run.readReportFile(`cypress-logs/thread_${threadNo}.txt`), /All specs passed!/);
+                assert.doesNotMatch(run.readReportFile(`cypress-logs/thread_${threadNo}.txt`), /Retry attempt/);
+            });
+            assert.deepEqual(statuses(run.results.filter((result) => /^(Partly u|U)nreported /.test(titleOf(result.fullName)))), [
+                'Partly unreported passes, but its result goes missing: unknown',
+                'Partly unreported produces a result: passed',
+                'Unreported passes without producing a result: unknown',
+            ]);
+
+            const generated = generatedResults(run.results);
+            const generatedMessage = (title) => generated.find((result) => titleOf(result.fullName) === title).statusDetails.message;
+            assert.equal(generated.length, 2);
+            assert.match(generatedMessage('Unreported passes without producing a result'), /^This test didn't produce a result, so its result is unknown\. Cypress finished running thread #8, but none of its tests produced a result, which usually means that the Allure writer isn't set up properly\./);
+            assert.match(generatedMessage('Partly unreported passes, but its result goes missing'), /^This test didn't produce a result, so its result is unknown\. Cypress finished running thread #9, and its other tests produced results, but this test's result is missing\./);
+
+            const reportErrors = parse(run.reportHtml).querySelectorAll('.cmr-error').map((element) => element.text).join('\n');
+            assert.ok(reportErrors.includes('ERROR: Thread #8 [cypress/e2e/mixed/unreported-every-test.cy.js]: Test results are missing! 1 test didn\'t produce a result, so it has been added to the Allure report as unknown'), reportErrors);
+            assert.ok(reportErrors.includes('ERROR: Thread #9 [cypress/e2e/mixed/unreported-one-test.cy.js]: Test results are missing! 1 test didn\'t produce a result, so it has been added to the Allure report as unknown'), reportErrors);
 
             // Cypress retried these tests 3 times (4 attempts)
             assert.match(run.output, /\(Attempt 3 of 4\) fails every attempt/);
@@ -518,18 +664,20 @@ describe('runner (real Cypress)', () => {
             // are run again by retryAllFailedSpecs. A test that passes on the 4th attempt fails 3 times in each run
             assert.equal(
                 run.readReportFile('thread-performance-summary.txt'),
-                '12 of 18 tests passed (66.67%), with 6 skipped. 1 thread crashed 2 times. 4 threads failed and had to be retried. 6 tests failed 8 times, 1 test failed 6 times, 2 tests failed 4 times and 2 tests failed 2 times',
+                '13 of 20 tests passed (65%). As on the Allure report\'s overview, the percentage only counts tests that passed, failed or were broken, so it leaves out 6 skipped tests and 2 tests whose result is unknown. 1 thread crashed 2 times. 4 threads failed and had to be retried. 2 tests didn\'t produce a result and have been filled in as unknown. 7 tests failed 8 times, 1 test failed 6 times, 2 tests failed 4 times and 2 tests failed 2 times.',
             );
 
             // a thread that was retried by retryAllFailedSpecs describes each of its attempts separately
-            assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((threadNo) => threadWarning(run, threadNo)), [
+            assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 8, 9].map((threadNo) => threadWarning(run, threadNo)), [
                 'In the first attempt: 2 tests failed 4 times and the spec file failed. In the second attempt: 2 tests failed 4 times and the spec file failed',
                 'The thread needed restarting 2 times',
-                'In the first attempt: 3 tests failed 4 times and the spec file failed. In the second attempt: 3 tests failed 4 times and the spec file failed',
+                'In the first attempt: 4 tests failed 4 times and the spec file failed. In the second attempt: 4 tests failed 4 times and the spec file failed',
                 'In the first attempt: 1 test failed 4 times and the spec file failed. In the second attempt: the spec file passed',
                 '1 test failed 2 times',
                 'In the first attempt: 1 test failed 4 times, 1 test failed 3 times, 1 test failed 2 times, 1 test failed 1 time and the spec file failed. In the second attempt: 1 test failed 4 times, 1 test failed 3 times, 1 test failed 2 times, 1 test failed 1 time and the spec file failed',
                 null,
+                'Test results are missing! 1 test didn\'t produce a result, so it has been added to the Allure report as unknown',
+                'Test results are missing! 1 test didn\'t produce a result, so it has been added to the Allure report as unknown',
             ]);
 
             // every attempt of every run is kept, and Allure shows each test once with its earlier attempts as retries
@@ -555,7 +703,7 @@ describe('runner (real Cypress)', () => {
             const unsuccessful = run.results.filter((result) => ['failed', 'broken'].includes(result.status));
             const screenshotsOf = (result) => (result.attachments || []).filter((attachment) => attachment.type === 'image/png');
 
-            assert.equal(unsuccessful.length, 66);
+            assert.equal(unsuccessful.length, 74);
             unsuccessful.forEach((result) => {
                 assert.equal(screenshotsOf(result).length, 1, `${result.name} (${result.status})`);
                 assert.ok(fs.existsSync(path.join(run.reportDir, 'allure-results', screenshotsOf(result)[0].source)), screenshotsOf(result)[0].name);
@@ -577,7 +725,7 @@ describe('runner (real Cypress)', () => {
                 return [testCase.status, testCase.retriesCount];
             };
 
-            assert.equal(testCases.length, 24);
+            assert.equal(testCases.length, 28);
 
             // retries are the results other than the latest, from every attempt of every run
             assert.deepEqual(shown('Retries fails every attempt'), ['failed', 7]);
@@ -588,6 +736,7 @@ describe('runner (real Cypress)', () => {
             assert.deepEqual(shown('Broken is broken by an unavailable environment'), ['broken', 7]);
             assert.deepEqual(shown('Failures throws an error'), ['broken', 7]);
             assert.deepEqual(shown('Failures fails an expect assertion'), ['failed', 7]);
+            assert.deepEqual(shown('Failures fails an assert assertion'), ['failed', 7]);
             assert.deepEqual(shown('Spec retry only passes when the spec file is retried'), ['passed', 4]);
             assert.deepEqual(shown('Spec retry passes every time'), ['passed', 1]);
             assert.deepEqual(shown('Test retries is retried twice before it passes'), ['passed', 2]);
@@ -595,8 +744,84 @@ describe('runner (real Cypress)', () => {
             assert.deepEqual(shown('Crashes runs once Cypress stops crashing'), ['passed', 0]);
             assert.deepEqual(shown('Skipped skips itself at runtime'), ['skipped', 0]);
             assert.deepEqual(shown('Skipped a skipped suite is skipped with its suite 2'), ['skipped', 0]);
+            assert.deepEqual(shown('Unreported passes without producing a result'), ['unknown', 0]);
+            assert.deepEqual(shown('Partly unreported produces a result'), ['passed', 0]);
+            assert.deepEqual(shown('Partly unreported passes, but its result goes missing'), ['unknown', 0]);
         } finally {
             fs.rmSync(markerDir, { recursive: true, force: true });
+            run.cleanup();
+        }
+    });
+
+    scenario('simulates a run without running any spec files (dryRun), giving every test a placeholder result', async () => {
+        const title = 'simulates a run without running any spec files (dryRun), giving every test a placeholder result';
+        const browserStack = await fakeBrowserStack();
+        const temp = createTempDir();
+        const historyDir = temp.file('history');
+        const markerDir = path.join(os.tmpdir(), `cmr-dry-run-markers-${Date.now()}`);
+
+        // the same spec files and config as "reports a mix of passed, failed, broken, skipped and retried tests", where tests
+        // fail, break and are retried, and a thread crashes
+        const run = await runScenario(title, {
+            phases: [{ specsDir: 'cypress/e2e/mixed', passthroughEnvArgs: `retryMarker=${markerDir}` }],
+            maxConcurrentThreads: 4,
+            retryAllFailedSpecs: 1,
+            dryRun: true,
+            // as well as writing the JUnit report, this would upload it if this weren't a dry run
+            jUnitReport: browserStack.jUnitReport,
+            // nothing creates this file, so if the threads weren't simulated, they'd wait for it for 10 minutes
+            waitForFileExist: { filepath: temp.file('never-created.json'), timeout: 600, stopWaitingWhenFirstThreadCompletes: false },
+        }, { historyDir });
+
+        try {
+            assert.equal(run.exitCode, 0, run.output);
+            assert.match(run.output, /dryRun is set to true\. Therefore, no spec files will be run/);
+            assert.match(run.output, /28 tests found in 9 spec files/);
+
+            // no spec file was run: no test counted its runs, Cypress didn't retry or take a screenshot of anything, nothing
+            // was retried, and each thread says it was simulated
+            assert.ok(!fs.existsSync(markerDir));
+            assert.doesNotMatch(run.output, /\(Attempt \d of \d\)/);
+            assert.doesNotMatch(run.output, /Retry attempt/);
+            assert.ok(!fs.existsSync(run.temp.file('screenshots')));
+            assert.match(run.readReportFile('cypress-logs/thread_1.txt'), /Dry run: "cypress\/e2e\/mixed\/broken\.cy\.js" wasn't run\. 3 placeholder results were written instead\./);
+
+            // every test has a placeholder result: tests that are skipped anyway are skipped, and every other test passed
+            assert.deepEqual(run.allureStatistic, { failed: 0, broken: 0, skipped: 5, passed: 23, unknown: 0, total: 28 });
+            assert.equal(run.results.length, 28);
+            run.results.forEach((result) => assert.match(result.statusDetails.message, /^This is a placeholder result, as this was a dry run \(dryRun\), so the spec file wasn't run\./, result.fullName));
+
+            // (a test that skips itself at runtime can't be known about without running it, so it passed)
+            assert.deepEqual(statuses(run.results).filter((status) => status.startsWith('Skipped ')), [
+                'Skipped a skipped suite is skipped with its suite 1: skipped',
+                'Skipped a skipped suite is skipped with its suite 2: skipped',
+                'Skipped has no callback: skipped',
+                'Skipped is skipped with it.skip: skipped',
+                'Skipped is skipped with xit: skipped',
+                'Skipped passes: passed',
+                'Skipped skips itself at runtime: passed',
+            ]);
+
+            // the placeholders are named like the results allure-cypress writes
+            assert.equal(run.results.find((result) => result.name === 'fails every attempt').fullName, 'cypress-multithreaded-runner:test/fixtures/cypress-project/cypress/e2e/mixed/retries.cy.js#Retries fails every attempt');
+
+            assert.equal(
+                run.readReportFile('thread-performance-summary.txt'),
+                'This was a dry run, so no spec files were run, and every test has a placeholder result. 23 of 23 tests passed (100%). As on the Allure report\'s overview, the percentage only counts tests that passed, failed or were broken, so it leaves out 5 skipped tests. No tests failed!',
+            );
+            assert.match(run.reportHtml, /This was a dry run \(dryRun\), so no spec files were run\. Every test has a placeholder result instead/);
+            assert.equal(run.cmrSummary.successPercentage, 100);
+
+            // the reports are written, but nothing outside the report directory is updated: the benchmark file and the Allure
+            // history aren't written, and the JUnit report isn't uploaded
+            assert.deepEqual(readJUnit(run.readReportFile('combined-junit-report.xml')).totals, { tests: 28, failures: 0, errors: 0, skipped: 5 });
+            assert.equal(browserStack.uploads.length, 0);
+            assert.ok(!fs.existsSync(run.temp.file('benchmarks.json')));
+            assert.ok(!fs.existsSync(historyDir));
+        } finally {
+            browserStack.close();
+            fs.rmSync(markerDir, { recursive: true, force: true });
+            temp.cleanup();
             run.cleanup();
         }
     });
@@ -634,7 +859,7 @@ describe('runner (real Cypress)', () => {
             ]);
             assert.ok(resultLines.some((line) => line.includes(' 100.00% ')), 'the longest experiment should be 100%');
             // Cypress occasionally fails to start (e.g. it can't connect to Electron). The runner restarts it, and the summary says so
-            assert.equal(results.match(/^3 of 3 tests passed \(100%\)\. (?:\d+ threads? crashed \d+ times?\. )?1 test failed 1 time$/gm).length, 4);
+            assert.equal(results.match(/^3 of 3 tests passed \(100%\)\. (?:\d+ threads? crashed \d+ times?\. )?1 test failed 1 time\.$/gm).length, 4);
             assert.match(results, /can be accessed at: ".*index\.html"/);
 
             // every run is archived with its own report

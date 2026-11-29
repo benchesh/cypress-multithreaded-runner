@@ -350,6 +350,46 @@ describe('runWithRetries', () => {
         assert.deepEqual(threads.map((thread) => thread.retryReasons), [{ failed: 1, stopped: 0 }, { failed: 0, stopped: 0 }, { failed: 0, stopped: 1 }]);
     });
 
+    it('stops subsequent phases again each time a retried thread in an earlier phase fails again, until retries run out', async () => {
+        // phase 1 is #1-3 and phase 2 is #4-7. #3 always fails, by which time #4 has passed, #5 & #6 are running and #7 is
+        // waiting for a free thread
+        const threads = createThreads([1, 1, 1, 2, 2, 2, 2]);
+        const { pool, fake, warnings } = createPool({
+            behaviour: (thread) => {
+                if (thread.threadNo === 3) return scripts.fail(100);
+                if (thread.threadNo >= 5) return scripts.hang();
+                return scripts.pass();
+            },
+            config: { maxConcurrentThreads: 3 },
+        });
+
+        const logs = [];
+
+        await runWithRetries({ pool, threads, retries: 2, retryDelay: 0, log: (msg) => logs.push(msg) });
+
+        // #4 passed before #3 failed, so it isn't retried. #7 never got the chance to run
+        assert.deepEqual(outcomes(threads), [Outcome.PASSED, Outcome.PASSED, Outcome.FAILED, Outcome.PASSED, Outcome.STOPPED, Outcome.STOPPED, Outcome.NOT_RUN]);
+        assert.deepEqual(threads.map((thread) => thread.attempts), [1, 1, 3, 1, 3, 3, 3]);
+        assert.deepEqual(threads.map((thread) => fake.spawnsFor(thread.threadNo)), [1, 1, 3, 1, 3, 3, 0]);
+
+        // every attempt ended the same way
+        assert.deepEqual([3, 5, 6, 7].map((threadNo) => threads[threadNo - 1].attemptHistory.map(({ outcome }) => outcome)), [
+            [Outcome.FAILED, Outcome.FAILED, Outcome.FAILED],
+            [Outcome.STOPPED, Outcome.STOPPED, Outcome.STOPPED],
+            [Outcome.STOPPED, Outcome.STOPPED, Outcome.STOPPED],
+            [Outcome.NOT_RUN, Outcome.NOT_RUN, Outcome.NOT_RUN],
+        ]);
+
+        // phase 2 was stopped in the first run, and again in each retry
+        assert.equal(warnings.filter((msg) => msg.startsWith('Thread #3 failed, and as it\'s from phase #1, all threads from following phases will be stopped immediately')).length, 3);
+
+        const retried = 'Thread #3: "spec3.cy.js"\nThread #5: "spec5.cy.js" (stopped)\nThread #6: "spec6.cy.js" (stopped)\nThread #7: "spec7.cy.js" (didn\'t run)\n';
+
+        assert.equal(logs.length, 2);
+        assert.ok(logs[0].includes(`1 thread failed and 3 threads were stopped because a thread in an earlier phase failed. Retry attempt 1 of 2 will begin:\n${retried}`), logs[0]);
+        assert.ok(logs[1].includes(`1 thread failed and 3 threads were stopped because a thread in an earlier phase failed. Retry attempt 2 of 2 will begin:\n${retried}`), logs[1]);
+    });
+
     it('does nothing more when everything passes', async () => {
         const threads = createThreads([1]);
         const { pool, fake } = createPool({ behaviour: () => scripts.pass(), phaseCount: 1 });

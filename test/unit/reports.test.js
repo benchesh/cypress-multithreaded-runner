@@ -71,7 +71,8 @@ describe('buildThreadReport', () => {
         assert.match(summary, /1 thread didn't complete due to timing out/);
         assert.match(summary, /1 thread didn't complete because a thread in an earlier phase failed/);
         assert.match(summary, /1 thread crashed 1 time/);
-        assert.match(summary, /2 tests didn't produce a result and have been filled in/);
+        // filled in for different reasons, so each status is counted
+        assert.match(summary, /2 tests didn't produce a result and have been filled in as failed \(1\) and broken \(1\)/);
 
         assert.match(reportText, /\[PHASE #1\]\n\nThread #1 \[spec1\.cy\.js\]\n█{8}░{42} 16\.67% \(10 seconds\)/);
         assert.match(reportText, /relative to thread #4, which was the longest at 1 minute/);
@@ -154,6 +155,32 @@ describe('buildThreadReport', () => {
             'CRITICAL ERROR: Thread did not complete!',
             'WARNING: In the first attempt: the thread went over the time limit of 1 minute. In the second attempt: the thread crashed 6 times, never recovering. 2 tests didn\'t produce a result, so they have been added to the Allure report as broken',
         ]);
+    });
+
+    it('treats threads that finished without producing any results as errors, saying that their tests were added as unknown', () => {
+        const threads = [
+            thread(1, 1, Outcome.PASSED, { hasResults: false }),
+            thread(2, 1, Outcome.FAILED, { hasResults: false }),
+            // no tests were found in the spec file, so there are none to add
+            thread(3, 1, Outcome.PASSED, { hasResults: false }),
+        ];
+
+        const unknown = test('unknown', { origin: 'filled' });
+        const threadOutcomes = new Map([[1, { tests: [unknown, unknown] }], [2, { tests: [unknown] }], [3, { tests: [] }]]);
+
+        const { entries, summary } = buildThreadReport({
+            threads,
+            threadOutcomes,
+            settings,
+            isPhaseSkipped: () => false,
+            testStats: computeTestStats([unknown, unknown, unknown]),
+        });
+
+        assert.deepEqual([...entries.values()].map((entry) => entry.status), ['error', 'error', 'error']);
+        assert.equal(entries.get(1).summary, 'ERROR: Thread #1 [spec1.cy.js]: Test results are missing! 2 tests didn\'t produce a result, so they have been added to the Allure report as unknown');
+        assert.equal(entries.get(2).summary, 'ERROR: Thread #2 [spec2.cy.js]: Test results are missing! 1 test didn\'t produce a result, so it has been added to the Allure report as unknown');
+        assert.equal(entries.get(3).summary, 'ERROR: Thread #3 [spec3.cy.js]: Test results are missing!');
+        assert.equal(summary, '0 of 0 tests passed (0%). As on the Allure report\'s overview, the percentage only counts tests that passed, failed or were broken, so it leaves out 3 tests whose result is unknown. 3 tests didn\'t produce a result and have been filled in as unknown.');
     });
 
     it('reports "No tests failed!" when everything passed', () => {

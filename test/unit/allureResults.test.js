@@ -1,8 +1,12 @@
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const fs = require('fs-extra');
 const path = require('path');
 const { AllureResultsStore, resultFullTitle, testHistoryId } = require('../../lib/allure/results');
+
+// how Allure derives a testCaseId from a result's fullName
+const md5 = (text) => crypto.createHash('md5').update(text).digest('hex');
 const { Thread } = require('../../lib/threads/Thread');
 const { createTempDir } = require('../helpers/tempDir');
 const { keepDirectory } = require('../helpers/artifacts');
@@ -67,6 +71,28 @@ describe('AllureResultsStore', () => {
         assert.equal(rootResults().length, 2);
         assert.equal(fs.existsSync(path.join(temp.dir, 'allure-results', '1')), false);
         assert.equal(fs.existsSync(path.join(temp.dir, 'allure-results', '1_fallback')), false);
+    });
+
+    it('writes results into a thread\'s own directory, to be collected like the results allure-cypress writes (dryRun)', () => {
+        const tests = [
+            { titlePath: ['Suite'], title: 'a', fullTitle: 'Suite a', tags: [] },
+            { titlePath: ['Suite'], title: 'b', fullTitle: 'Suite b', tags: [] },
+        ];
+
+        const written = store.writeThreadResults(thread, [
+            { test: tests[0], status: 'passed', message: 'placeholder' },
+            { test: tests[1], status: 'skipped', message: 'placeholder' },
+        ]);
+
+        assert.equal(written, 2);
+        assert.equal(fs.readdirSync(path.join(temp.dir, 'allure-results', '1')).length, 2);
+        assert.equal(rootResults().length, 0);
+
+        store.collect(thread);
+
+        assert.equal(thread.hasResults, true);
+        assert.deepEqual(thread.results.map((r) => [r.fullTitle, r.status]).sort(), [['Suite a', 'passed'], ['Suite b', 'skipped']]);
+        assert.deepEqual(rootResults().map((result) => result.statusDetails.message), ['placeholder', 'placeholder']);
     });
 
     it('uses the fallback results when the main adapter produced none', () => {
@@ -147,7 +173,11 @@ describe('AllureResultsStore', () => {
 
         assert.equal(result.status, 'broken');
         assert.equal(result.name, 'missing');
-        assert.equal(result.fullName, test.fullTitle);
+        // named as allure-cypress names its results. There's no package.json, so there's no project name to start with
+        assert.equal(result.fullName, 'cypress/e2e/flaky.cy.js#Suite Nested Deeper Deepest missing');
+        assert.deepEqual(result.titlePath, ['cypress', 'e2e', 'flaky.cy.js', 'Suite', 'Nested', 'Deeper', 'Deepest']);
+        assert.equal(result.testCaseId, md5(result.fullName));
+        assert.equal(resultFullTitle(result), test.fullTitle);
         assert.equal(result.historyId, testHistoryId('cypress/e2e/flaky.cy.js', test.fullTitle));
         assert.deepEqual(result.statusDetails, { message: 'why' });
         assert.deepEqual(result.labels, [
@@ -159,5 +189,26 @@ describe('AllureResultsStore', () => {
             { name: 'tag', value: '@smoke' },
         ]);
         assert.equal(result.start, 1000);
+    });
+
+    it('names the results it writes after the nearest package.json above the current directory, as allure-cypress does', () => {
+        // the Cypress project is in a subdirectory of the package, like test/fixtures/cypress-project in this repo
+        fs.writeJsonSync(path.join(temp.dir, 'package.json'), { name: 'my-package' });
+        const projectDir = path.join(temp.dir, 'e2e-project');
+        const projectStore = new AllureResultsStore({ allureResultsDir: path.join(temp.dir, 'allure-results'), cwd: projectDir });
+        const test = { titlePath: ['Suite'], title: 'missing', fullTitle: 'Suite missing', tags: [] };
+
+        projectStore.writeSyntheticResult({ spec: path.join(projectDir, 'cypress/e2e/a.cy.js'), test, status: 'failed', message: 'why' });
+
+        const [result] = rootResults();
+
+        assert.equal(result.fullName, 'my-package:e2e-project/cypress/e2e/a.cy.js#Suite missing');
+        assert.deepEqual(result.titlePath, ['my-package', 'e2e-project', 'cypress', 'e2e', 'a.cy.js', 'Suite']);
+        assert.equal(result.testCaseId, md5(result.fullName));
+        assert.deepEqual(result.labels.slice(0, 2), [
+            { name: 'package', value: 'my-package.e2e-project.cypress.e2e.a.cy.js' },
+            { name: 'path', value: 'cypress/e2e/a.cy.js' },
+        ]);
+        assert.equal(resultFullTitle(result), test.fullTitle);
     });
 });

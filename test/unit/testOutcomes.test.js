@@ -20,6 +20,7 @@ const createThread = (outcome, results = []) => {
     const thread = new Thread({ threadNo: 1, phase: { phaseNo: 1 }, spec: 'a.cy.js' });
     thread.outcome = outcome;
     thread.results = results.map(([fullTitle, status, attempt = 1, start = 0]) => ({ fullTitle, status, attempt, start }));
+    thread.hasResults = results.length > 0;
     return thread;
 };
 
@@ -109,12 +110,47 @@ describe('resolveThreadOutcomes', () => {
         });
     });
 
-    it('does not fill in tests for threads that finished normally, but reports them as unaccounted', () => {
-        const { tests, missing, unaccounted } = resolveThreadOutcomes(createThread(Outcome.FAILED, [['S a', 'failed']]), discovery([discovered('S a'), discovered('S b')]), settings);
+    it('fills in every test as unknown when Cypress finished running the thread but it produced no results (leaving pending tests skipped)', () => {
+        [Outcome.PASSED, Outcome.FAILED].forEach((outcome) => {
+            const { tests, missing, unaccounted } = resolveThreadOutcomes(createThread(outcome), discovery([
+                discovered('S test'),
+                discovered('S pending', { pending: true }),
+                discovered('S not grepped', { grepIncluded: false }),
+            ]), settings);
+
+            assert.deepEqual(missing.map((m) => [m.test.fullTitle, m.status]), [['S test', 'unknown'], ['S pending', 'skipped']], outcome);
+            assert.match(missing[0].message, /^This test didn't produce a result, so its result is unknown\. Cypress finished running thread #1, but none of its tests produced a result/);
+            assert.match(missing[1].message, /^This test is pending\. /);
+            assert.deepEqual(tests.map((t) => [t.status, t.origin, Boolean(t.notRun)]), [['unknown', 'filled', false], ['skipped', 'filled', false]], outcome);
+            assert.deepEqual(unaccounted, []);
+        });
+    });
+
+    it('fills in a test without a result as unknown when every other result belongs to a test found in the spec file', () => {
+        // grep leaves "S c" out, but it still belongs to the spec file
+        const { tests, missing, unaccounted } = resolveThreadOutcomes(
+            createThread(Outcome.FAILED, [['S a', 'failed'], ['S c', 'skipped']]),
+            discovery([discovered('S a'), discovered('S b'), discovered('S c', { grepIncluded: false })]),
+            settings,
+        );
+
+        assert.deepEqual(missing.map((m) => [m.test.fullTitle, m.status]), [['S b', 'unknown']]);
+        assert.match(missing[0].message, /^This test didn't produce a result, so its result is unknown\. Cypress finished running thread #1, and its other tests produced results, but this test's result is missing\./);
+        assert.deepEqual(tests.map((t) => [t.fullTitle, t.status, t.origin]), [['S a', 'failed', 'result'], ['S c', 'skipped', 'result'], ['S b', 'unknown', 'filled']]);
+        assert.deepEqual(unaccounted, []);
+    });
+
+    it('does not fill in tests without a result when the thread produced a result for a test not found in the spec file, but reports them as unaccounted', () => {
+        // most likely the same test, with a title that's only known at runtime
+        const { tests, missing, unaccounted } = resolveThreadOutcomes(
+            createThread(Outcome.PASSED, [['S a', 'passed'], ['S b at 10:42', 'passed']]),
+            discovery([discovered('S a'), discovered('S b')]),
+            settings,
+        );
 
         assert.deepEqual(missing, []);
         assert.deepEqual(unaccounted.map((t) => t.fullTitle), ['S b']);
-        assert.equal(tests.length, 1);
+        assert.equal(tests.length, 2);
     });
 
     it('matches estimated discoveries by title alone', () => {
@@ -156,25 +192,35 @@ describe('computeTestStats', () => {
             outcome('broken', { origin: 'filled' }),
             outcome('skipped'),
             outcome('failed', { notRun: true, origin: 'filled' }),
+            outcome('unknown', { origin: 'filled' }),
         ]);
 
         assert.deepEqual(stats, {
-            total: 8,
+            total: 9,
             passed: 3,
             failed: 2,
             broken: 1,
             skipped: 2,
-            unknown: 0,
+            unknown: 1,
             notRun: 1,
-            filledIn: 2,
+            filledIn: 3,
+            filledInAs: { broken: 1, failed: 1, unknown: 1 },
             assumedPassed: 1,
-            // 3 passed of 6 (8 tests minus 2 skipped). The test assumed to have passed previously counts as passed
+            // as on the Allure report's overview, only the tests that passed, failed or were broken are counted: 3 passed
+            // of 6, leaving out the 2 skipped tests and the unknown one. The test assumed to have passed previously counts
+            // as passed
+            countedTowardsPercentage: 6,
             successPercentage: 50,
         });
     });
 
-    it('rounds to two decimal places and handles no tests', () => {
-        assert.equal(computeTestStats([outcome('passed'), outcome('passed'), outcome('failed')]).successPercentage, 66.67);
+    it('rounds down to two decimal places, exactly as the Allure report does, and handles no tests', () => {
+        const stats = (passed, failed) => computeTestStats([...Array(passed).fill(outcome('passed')), ...Array(failed).fill(outcome('failed'))]);
+
+        assert.equal(stats(2, 1).successPercentage, 66.66);
+        // floating point rounding makes Allure show 28.99% rather than 29%, so the runner does too
+        assert.equal(stats(29, 71).successPercentage, 28.99);
+        assert.equal(computeTestStats([outcome('skipped'), outcome('unknown')]).successPercentage, 0);
         assert.equal(computeTestStats([]).successPercentage, 0);
     });
 

@@ -20,6 +20,8 @@ describe('parseCliArgs', () => {
         assert.deepEqual(args.specFiles, ['a.cy.js', 'b.cy.js']);
         assert.equal(args.maxConcurrentThreads, 2);
         assert.equal(args['report-dir'], undefined);
+        assert.equal(parseCliArgs(argv('--dry-run')).dryRun, true);
+        assert.equal(parseCliArgs(argv('--dryRun')).dryRun, true);
     });
 
     it('resolves the runFailedSpecFilesFromReportURL & runMostRecentlyFailedSpecFilesFromReportsDir aliases', () => {
@@ -75,6 +77,7 @@ describe('normaliseSettings', () => {
         const settings = normaliseSettings({ phases: [{ specsDir: 'specs' }] });
 
         assert.equal(settings.clean, false);
+        assert.equal(settings.dryRun, false);
         assert.equal(settings.generateAllure, true);
         assert.equal(settings.openAllure, false);
         assert.equal(settings.combineAllure, true);

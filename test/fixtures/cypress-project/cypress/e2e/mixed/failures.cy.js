@@ -15,6 +15,10 @@ describe('Failures', { retries: { runMode: 3 } }, () => {
         cy.wrap(1, { timeout: 100 }).should('equal', 2);
     });
 
+    it('fails an assert assertion', () => {
+        assert.equal(1, 2);
+    });
+
     it('throws an error', () => {
         throw new Error('something unexpected happened');
     });
